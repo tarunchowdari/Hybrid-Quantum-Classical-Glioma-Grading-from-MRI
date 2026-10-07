@@ -6,7 +6,11 @@ pandas
 matplotlib
 tqdm
 nibabel
+scikit-image
+joblib
 # PyTorch: install the build matching your CUDA version from https://pytorch.org/get-started/locally/
 torch
 # Optional, only for `python quantum_hybrid.py --check` (simulator cross-check)
 pennylane
+# Optional, only for `classical_ml.py --model xgboost`
+xgboost

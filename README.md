@@ -136,6 +136,8 @@ pip install -r requirements.txt
 python preprocess_brats.py --root "<path to BraTS2020>" --out data_64
 python baselines.py --model pca_lr --pca 64
 python baselines.py --model cnn --epochs 30 --seeds 3
+python extract_features.py --data data_64/slices.npz --out data_64/features.npz
+python classical_ml.py --model random_forest --seeds 3 --importance   # also: logreg, svm_rbf, hist_gb, xgboost
 python quantum_hybrid.py --check
 python quantum_hybrid.py --encoder cnn --core quantum   --qubits 6 --layers 3 --seeds 3
 python quantum_hybrid.py --encoder cnn --core classical --qubits 6 --seeds 3
@@ -149,10 +151,23 @@ affect the classical models. The stored results were produced by an earlier vers
 duplicated code into `common.py` and `torch_utils.py`; I checked that the current scripts give identical results to that
 version on the same data and seeds.
 
+## Classical machine learning (no deep learning)
+
+`extract_features.py` turns each 4-channel crop into 83 hand-crafted features: per modality, intensity statistics
+(mean, std, skewness, kurtosis, percentiles, entropy, bright/dark fractions), Sobel gradient statistics and GLCM texture
+(20 each, 80 in total), plus 3 cross-modality "enhancement" features. `classical_ml.py` then fits logistic regression, an
+RBF SVM, a random forest, histogram gradient boosting or (optionally) XGBoost on them. They use the same patient-level folds,
+the same class balancing, the same patient-level aggregation and the same held-out test protocol as every other model, with
+fixed default settings and no hyper-parameter search. Because the crops were resized, tumour size is not available to these
+features. `--importance` lists the most informative features. Results for these models are not in the tables above yet; run them
+on your data and add them.
+
 ## Repo contents
 
 - `preprocess_brats.py` - cropping, normalisation, patient-level splits
 - `baselines.py` - PCA + logistic regression and the CNN baseline
+- `extract_features.py` - hand-crafted intensity, gradient and texture features per slice
+- `classical_ml.py` - classical ML models (logreg, SVM, random forest, gradient boosting, XGBoost) on those features
 - `quantum_hybrid.py` - circuit simulator, hybrid models, ablations, simulator self-test (`--check`)
 - `common.py` - data loading, patient-level metrics, cross-validation driver (no PyTorch needed)
 - `torch_utils.py` - shared CNN backbone, augmentation and training loop
