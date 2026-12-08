@@ -44,18 +44,70 @@ The crops use the ground-truth tumour mask, as [1] also does. A real system woul
 4. We **read out** the expectation value of Pauli-Z on each qubit, giving n numbers between -1 and 1.
 5. A small classical **head** turns those n numbers into an HGG/LGG probability.
 
-The circuit is a statevector simulator I wrote in PyTorch [7] (`quantum_hybrid.py`). Ry and CZ only ever produce real amplitudes,
-so it is ordinary real tensor algebra that trains with normal autograd on the GPU. `python quantum_hybrid.py --check` compares it
-against a brute-force dense-matrix simulation and against PennyLane [6]; the maximum difference is about 1e-16.
+The circuit is a statevector simulator I wrote in PyTorch [7] (`quantum_hybrid.py`). The default Ry/CZ circuit uses real
+tensor operations. The optional `--qft` applies a quantum Fourier transform after amplitude encoding and uses the same
+real gates on its two components. `python quantum_hybrid.py --check` compares both variants with dense matrices and
+checks gradients for the amplitudes and rotation angles. It also checks the default circuit against PennyLane [6] when installed.
 
 To test whether the circuit matters, the **classical core** option swaps the circuit for a `Linear(2^n -> n) + tanh` layer with
-a similar parameter count, same input and same readout size.
+the same input and readout sizes. At six qubits the cores have 18 and 390 trainable parameters, respectively. The total
+parameter counts are close for the CNN-based models because they share the same encoder and head architecture.
 
 Training: 30 epochs, AdamW + OneCycle, batch 64, class-weighted BCE. The circuit's rotation angles get their own learning rate (0.05).
 Slice probabilities are averaged per patient, and **patient-level** numbers are the ones reported below. Classical tooling:
 scikit-learn [8].
 
 ## Results
+
+### Native-space subregion measurements
+
+The regional experiment adds 36 features per patient. For each MRI modality, it records the 10th, 50th and 90th
+intensity percentiles inside each of the three annotated tumour subregions. Intensities are standardized against
+nonzero voxels outside the tumour on a three-voxel sampling grid. A missing subregion contributes three zeros.
+The inputs also include pooled slice features and mask geometry. This method requires the full annotated segmentation.
+
+The paired experiments use the same 313 development patients, five outer folds and a fixed 0.5 threshold.
+L2 logistic regression selects its regularization strength on four inner patient folds. Extra Trees and logistic
+regression use three seeds. The deterministic SVM uses one. The ensemble averages the patient-level scores of
+Extra Trees and the two-epoch classical CNN with equal weights. Per-fold metrics are in [results/regional](results/regional).
+
+| Model | Regional MRI | Accuracy | Balanced acc. | AUC |
+|---|---|---:|---:|---:|
+| Extra Trees | Off | 0.9242 | 0.8436 | 0.9474 |
+| Extra Trees | On | 0.9328 | 0.8586 | 0.9516 |
+| Logistic regression with inner CV | Off | 0.8984 | 0.8746 | 0.9409 |
+| Logistic regression with inner CV | On | 0.9049 | 0.8831 | 0.9427 |
+| RBF SVM | Off | 0.9039 | 0.8341 | 0.9385 |
+| RBF SVM | On | 0.9102 | 0.8445 | 0.9382 |
+| CNN and Extra Trees ensemble | Off | 0.9252 | 0.8946 | 0.9571 |
+| CNN and Extra Trees ensemble | On | 0.9273 | 0.8938 | 0.9593 |
+
+Run these commands from the project checkout.
+
+```powershell
+python classical_ml.py --model extra_trees --patient-level --regional-mri --brats-root ../BraTS2020 --data ../data_64/features.npz --seeds 3 --out results/regional
+python ensemble.py --regional-mri --brats-root ../BraTS2020 --data ../data_64/features.npz --slices ../data_64/slices.npz --amp --out results/regional
+```
+
+### Optimization runs on BraTS 2020
+
+Scores are patient-level means over the same five development folds and three seeds. The neural runs used two epochs and
+bfloat16 mixed precision, except for the five-epoch comparison. The existing 56-patient holdout was excluded.
+Raw fold and seed results are in [results/optimized](results/optimized).
+
+| Model | Accuracy | Balanced acc. | AUC |
+|---|---:|---:|---:|
+| CNN → classical layer, 2 epochs | 0.910 | **0.908** | 0.9569 |
+| CNN → classical layer, 5 epochs | 0.902 | 0.890 | 0.9552 |
+| CNN alone, width 16 | 0.892 | 0.897 | 0.9556 |
+| CNN alone, width 32 | 0.892 | 0.897 | **0.9573** |
+| CNN → quantum circuit | 0.896 | 0.892 | 0.9506 |
+| CNN → quantum circuit with QFT | 0.900 | 0.892 | 0.9477 |
+| Slice-level random forest | 0.906 | 0.820 | 0.9439 |
+| Patient-level Extra Trees with annotated mask features | **0.924** | 0.844 | 0.9474 |
+
+The two-epoch classical model had the highest balanced accuracy of these runs. Its AUC was within 0.0004 of the width-32 CNN.
+The QFT variant yielded lower AUC in this comparison. These are development comparisons on one dataset.
 
 ### Cross-validation, patient level (5 folds x 3 seeds, mean +- std)
 
@@ -150,6 +202,29 @@ repo are in `results/cv/` (final cross-validation runs), `results/superseded/` (
 affect the classical models. The stored results were produced by an earlier version of these scripts, before I merged
 duplicated code into `common.py` and `torch_utils.py`; I checked that the current scripts give identical results to that
 version on the same data and seeds.
+
+### Reproduce the optimization runs
+
+The commands below assume the BraTS dataset and prepared arrays are in the parent workspace folder. Add `--jobs 4` to preprocessing
+and feature extraction to parallelize those steps. The data check compared all 5,904 crops, 83 features per crop, labels and fold
+assignments with the existing archives and found exact matches.
+
+```powershell
+python quantum_hybrid.py --check
+python quantum_hybrid.py --encoder cnn --core classical --epochs 2 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized
+python quantum_hybrid.py --encoder cnn --core classical --epochs 5 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized/5_epochs
+python quantum_hybrid.py --encoder cnn --core quantum --epochs 2 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized
+python quantum_hybrid.py --encoder cnn --core quantum --qft --epochs 2 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized
+python baselines.py --model cnn --epochs 2 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized
+python baselines.py --model cnn --width 32 --epochs 2 --amp --seeds 3 --data ../data_64/slices.npz --out results/optimized
+python classical_ml.py --model random_forest --seeds 3 --data ../data_64/features.npz --out results/optimized
+python classical_ml.py --model extra_trees --patient-level --brats-root ../BraTS2020 --seeds 3 --data ../data_64/features.npz --out results/optimized
+```
+
+`--amp` uses CUDA bfloat16 for the neural network and float32 for the statevector. Omitting it uses the default float32 path.
+The patient-level Extra Trees model pools the mean and standard deviation of each feature across a patient's slices.
+With `--brats-root`, it also uses tumour size, extent and subregion fractions from the annotated segmentation. That run
+requires an annotated mask for each patient being scored and uses extra information from those masks.
 
 ## Classical machine learning (no deep learning)
 

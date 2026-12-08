@@ -22,7 +22,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, parallel_config
 from scipy import ndimage, stats
 from skimage.feature import graycomatrix, graycoprops
 from tqdm import tqdm
@@ -45,9 +45,10 @@ def image_features(img):
 
     # --- intensity statistics
     add("mean", img.mean())
-    add("std", img.std())
-    add("skew", stats.skew(img, axis=None))
-    add("kurtosis", stats.kurtosis(img, axis=None))
+    std = img.std()
+    add("std", std)
+    add("skew", stats.skew(img, axis=None) if std else 0.0)
+    add("kurtosis", stats.kurtosis(img, axis=None) if std else 0.0)
     for p, v in zip(PERCENTILES, np.percentile(img, PERCENTILES)):
         add(f"p{p:02d}", v)
     hist, _ = np.histogram(img, bins=GLCM_LEVELS, range=Z_RANGE)
@@ -66,7 +67,7 @@ def image_features(img):
     lo, hi = Z_RANGE
     quantised = np.floor(np.clip((img - lo) / (hi - lo), 0, 1 - 1e-6) * GLCM_LEVELS).astype(np.uint8)
     glcm = graycomatrix(quantised, distances=[1, 2], angles=[0, np.pi / 4, np.pi / 2, 3 * np.pi / 4],
-                        levels=GLCM_LEVELS, symmetric=True, normed=True)
+                        levels=GLCM_LEVELS, symmetric=True)
     for prop in GLCM_PROPS:
         add(f"glcm_{prop}", graycoprops(glcm, prop).mean())
     return names, values
@@ -102,19 +103,24 @@ def main():
     ap.add_argument("--jobs", type=int, default=-1, help="parallel workers (-1 = all cores, 1 = no parallelism)")
     args = ap.parse_args()
 
-    d = np.load(args.data, allow_pickle=True)
-    X = d["X"]
+    with np.load(args.data, allow_pickle=False) as d:
+        X = d["X"]
+        metadata = {key: d[key] for key in ("y", "patient", "z", "fold")}
+    if X.ndim != 4 or X.shape[1] != len(MODALITIES) or not len(X):
+        ap.error("expected a nonempty array of four-channel crops")
     names = slice_features(X[0])[0]
     print(f"{len(X)} slices -> {len(names)} features each")
 
-    chunks = np.array_split(np.arange(len(X)), max(1, len(X) // 64))
-    parts = Parallel(n_jobs=args.jobs)(delayed(_chunk_features)(X[idx]) for idx in tqdm(chunks, desc="features"))
-    F = np.concatenate(parts).astype(np.float32)
+    starts = range(0, len(X), 64)
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        parts = Parallel(n_jobs=args.jobs, return_as="generator")(
+            delayed(_chunk_features)(X[start:start + 64]) for start in starts
+        )
+        F = np.concatenate(list(tqdm(parts, total=len(starts), desc="features")))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, X=F, y=d["y"], patient=d["patient"], z=d["z"], fold=d["fold"],
-                        feature_names=np.array(names))
+    np.savez_compressed(out, X=F, feature_names=np.array(names), **metadata)
     print(f"Saved {F.shape} features to {out}")
 
 

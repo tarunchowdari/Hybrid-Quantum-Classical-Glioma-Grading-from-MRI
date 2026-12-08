@@ -8,11 +8,13 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 from scipy.ndimage import zoom
+from joblib import Parallel, delayed
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from tqdm import tqdm
 
+from common import TEST_FOLD
+
 MODALITIES = ["t1", "t1ce", "t2", "flair"]  # channel order in the output
-TEST_FOLD = -1
 
 
 # ----------------------------------------------------------------------------- finding the files
@@ -36,7 +38,7 @@ def find_cases(root):
                 continue
             path = Path(dirpath) / filename
             # "seg" also matches the oddly named mask of one patient ("..._Segm.nii").
-            if "seg" in stem:
+            if stem.endswith(("_seg", "_segm")):
                 found["seg"] = path
             elif stem.endswith("_t1ce"):
                 found["t1ce"] = path
@@ -53,12 +55,13 @@ def find_cases(root):
 
 def load_grades(root):
     """Read {patient id: 'HGG' | 'LGG'} from name_mapping.csv; returns (grades, csv path) or (None, None)."""
-    csv_files = list(Path(root).rglob("name_mapping.csv"))
+    csv_files = sorted(Path(root).rglob("name_mapping.csv"))
     if not csv_files:
         return None, None
     with open(csv_files[0], newline="", encoding="utf-8-sig") as fh:
-        rows = list(csv.DictReader(fh))
-    columns = list(rows[0].keys())
+        reader = csv.DictReader(fh)
+        rows = list(reader)
+        columns = reader.fieldnames or []
     id_col = next((c for c in columns if "2020" in c and "id" in c.lower()), None)
     grade_col = next((c for c in columns if c.strip().lower() == "grade"), None)
     if id_col is None or grade_col is None:
@@ -69,14 +72,15 @@ def load_grades(root):
 
 # ----------------------------------------------------------------------------- image processing
 def zscore(volume):
-    """Normalise to zero mean and unit variance over the non-zero voxels; background stays 0."""
-    out = np.zeros(volume.shape, dtype=np.float32)
+    """Normalise a writable float32 volume in place, keeping the background at zero."""
     brain = volume != 0
-    if brain.sum() == 0:
-        return out
-    mean, std = volume[brain].mean(), volume[brain].std()
-    out[brain] = (volume[brain] - mean) / (std + 1e-6)
-    return out
+    values = volume[brain]
+    if values.size:
+        mean, std = values.mean(), values.std()
+        values -= mean
+        values /= std + 1e-6
+        volume[brain] = values
+    return volume
 
 
 def resize_hw(patch, size):
@@ -90,24 +94,32 @@ def resize_hw(patch, size):
 
 def process_case(files, size, max_slices, min_area, margin):
     """Return the cropped slices (4, size, size) of one patient and their axial slice indices."""
-    tumour = np.asanyarray(nib.load(str(files["seg"])).dataobj) > 0
-    volume = np.stack([zscore(np.asanyarray(nib.load(str(files[m])).dataobj).astype(np.float32))
-                       for m in MODALITIES])
+    seg = nib.load(files["seg"])
+    tumour = np.asanyarray(seg.dataobj) > 0
     height, width = tumour.shape[:2]
     areas = tumour.sum(axis=(0, 1))
     chosen = [int(z) for z in np.argsort(-areas) if areas[z] >= min_area][:max_slices]
 
-    crops, slice_ids = [], []
-    for z in sorted(chosen):
+    boxes = []
+    slice_ids = sorted(chosen)
+    for z in slice_ids:
         rows, cols = np.where(tumour[:, :, z])
         y0, y1, x0, x1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
         side = int(max(y1 - y0, x1 - x0) + 2 * margin)
         side = min(max(side, 16), height, width)
         top = int(np.clip((y0 + y1) // 2 - side // 2, 0, height - side))
         left = int(np.clip((x0 + x1) // 2 - side // 2, 0, width - side))
-        patch = volume[:, top:top + side, left:left + side, z]
-        crops.append(resize_hw(patch, size).astype(np.float16))
-        slice_ids.append(z)
+        boxes.append((slice(top, top + side), slice(left, left + side), z))
+    crops = np.empty((len(boxes), len(MODALITIES), size, size), dtype=np.float16)
+    if not boxes:
+        return crops, slice_ids
+    for channel, modality in enumerate(MODALITIES):
+        image = nib.load(files[modality])
+        if image.shape != seg.shape or not np.allclose(image.affine, seg.affine, atol=1e-4):
+            raise ValueError(f"Image and mask grids differ for {files[modality]}")
+        volume = zscore(np.asanyarray(image.dataobj).astype(np.float32))
+        for i, box in enumerate(boxes):
+            crops[i, channel] = resize_hw(volume[box][None, ...], size)[0]
     return crops, slice_ids
 
 
@@ -150,15 +162,18 @@ def save_preview(path, X, y, patient, z, seed):
         print("matplotlib not installed: preview skipped")
         return
     rng = np.random.default_rng(seed)
-    picks = list(rng.choice(np.where(y == 1)[0], 4, replace=False)) + \
-            list(rng.choice(np.where(y == 0)[0], 4, replace=False))
+    per_grade = [np.flatnonzero(y == label) for label in (1, 0)]
+    picks = [rng.choice(indices, min(4, len(indices)), replace=False) for indices in per_grade]
     fig, axes = plt.subplots(2, 4, figsize=(10, 5.5))
-    for ax, i in zip(axes.ravel(), picks):
-        ax.imshow(X[i, MODALITIES.index("flair")].astype(np.float32), cmap="gray")
-        ax.set_title(f"{'HGG' if y[i] else 'LGG'} {patient[i][-3:]} z={z[i]}", fontsize=9)
-        ax.axis("off")
+    for axes_row, indices in zip(axes, picks):
+        for ax in axes_row:
+            ax.axis("off")
+        for ax, i in zip(axes_row, indices):
+            ax.imshow(X[i, MODALITIES.index("flair")].astype(np.float32), cmap="gray")
+            ax.set_title(f"{'HGG' if y[i] else 'LGG'} {patient[i][-3:]} z={z[i]}", fontsize=9)
     plt.tight_layout()
     plt.savefig(path, dpi=110)
+    plt.close(fig)
     print(f"Saved preview to {path}")
 
 
@@ -174,7 +189,10 @@ def main():
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--test-frac", type=float, default=0.15, help="fraction of patients held out for testing")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--jobs", type=int, default=1, help="parallel case readers (try 2–4 on an SSD)")
     args = ap.parse_args()
+    if min(args.size, args.max_slices, args.min_area) < 1 or args.margin < 0 or args.jobs == 0:
+        ap.error("size, max-slices and min-area must be positive, margin nonnegative and jobs nonzero")
 
     root = Path(args.root)
     train_root = root / "BraTS2020_TrainingData"
@@ -200,13 +218,16 @@ def main():
         sys.exit("No case ID matched the grade table. Check the ID column of name_mapping.csv.")
 
     X, y, patient, z = [], [], [], []
-    for case_id in tqdm(usable, desc="patients"):
-        crops, slice_ids = process_case(cases[case_id], args.size, args.max_slices, args.min_area, args.margin)
-        for crop, slice_id in zip(crops, slice_ids):
-            X.append(crop)
-            y.append(1 if grades[case_id] == "HGG" else 0)
-            patient.append(case_id)
-            z.append(slice_id)
+    with Parallel(n_jobs=args.jobs, prefer="threads", return_as="generator") as parallel:
+        processed = parallel(delayed(process_case)(cases[case_id], args.size, args.max_slices,
+                                                  args.min_area, args.margin) for case_id in usable)
+        for case_id, (crops, slice_ids) in zip(usable, tqdm(processed, total=len(usable), desc="patients")):
+            X.extend(crops)
+            y.extend([int(grades[case_id] == "HGG")] * len(crops))
+            patient.extend([case_id] * len(crops))
+            z.extend(slice_ids)
+    if not X:
+        sys.exit("No tumour slices met the requested minimum area.")
     X = np.stack(X)
     y = np.array(y, dtype=np.int64)
     patient = np.array(patient)

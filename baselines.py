@@ -42,7 +42,7 @@ def make_cnn(args):
         seed_everything(seed)
         model = SmallCNN(args.width).to(device)
         probs = fit_and_predict(model, X_train, y_train, X_val, epochs=args.epochs, batch_size=args.bs,
-                                lr=args.lr, device=device, augment_inputs=True, log_every=5)
+                                lr=args.lr, device=device, augment_inputs=True, log_every=5, amp=args.amp)
         return probs, count_params(model)
 
     return fit_predict
@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--bs", type=int, default=64, help="cnn only: batch size")
     ap.add_argument("--lr", type=float, default=2e-3, help="cnn only: peak learning rate")
     ap.add_argument("--width", type=int, default=16, help="cnn only: channels in the first conv block")
+    ap.add_argument("--amp", action="store_true", help="cnn only: use bfloat16 mixed precision on CUDA")
     ap.add_argument("--seeds", type=int, default=1, help="repeat the whole CV with this many seeds")
     ap.add_argument("--eval-test", action="store_true",
                     help="train on all CV patients and score the held-out test patients (use ONCE)")
@@ -67,7 +68,7 @@ def main():
     if args.model == "pca_lr":
         fit_predict, tag = make_pca_lr(args), f"pca_lr_pca{args.pca}"
     else:
-        fit_predict, tag = make_cnn(args), f"cnn_w{args.width}"
+        fit_predict, tag = make_cnn(args), f"cnn_w{args.width}" + ("_amp" if args.amp else "")
     run_experiment(fit_predict, args, tag)
 
 

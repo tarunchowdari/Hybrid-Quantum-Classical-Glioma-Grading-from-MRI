@@ -39,12 +39,20 @@ def augment(x):
 
 
 def fit_and_predict(model, X_train, y_train, X_val, *, epochs, batch_size, lr, device,
-                    circuit_lr=None, augment_inputs=False, log_every=5):
+                    circuit_lr=None, augment_inputs=False, log_every=5, amp=False):
     """Train `model` with class-weighted BCE and AdamW + OneCycle, then return P(HGG) for `X_val`.
 
     Parameters named `theta` (the circuit's rotation angles) get their own learning rate `circuit_lr`
     and no weight decay, because angles live on a different scale than network weights.
     """
+    if batch_size < 1 or epochs < 1:
+        raise ValueError("Batch size and epochs must be positive")
+    if augment_inputs and (X_train.ndim != 4 or X_train.shape[-1] != X_train.shape[-2] or X_train.shape[-1] < 8):
+        raise ValueError("The CNN expects square image crops at least 8 pixels wide")
+    if amp and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("--amp requires CUDA with bfloat16 support")
+    if amp and augment_inputs:
+        model.to(memory_format=torch.channels_last)
     Xt = torch.from_numpy(X_train).to(device)  # stays float16 on the device, cast per batch
     yt = torch.from_numpy(y_train).float().to(device)
     Xv = torch.from_numpy(X_val).to(device)
@@ -64,26 +72,32 @@ def fit_and_predict(model, X_train, y_train, X_val, *, epochs, batch_size, lr, d
     for epoch in range(epochs):
         model.train()
         order = torch.randperm(len(Xt), device=device)
-        total_loss = 0.0
+        log_loss = (epoch + 1) % log_every == 0 or epoch == 0
+        total_loss = torch.zeros((), device=device) if log_loss else None
         for i in range(0, len(Xt), batch_size):
             idx = order[i:i + batch_size]
-            if len(idx) < 2:  # batch norm needs at least two samples
-                continue
             xb = Xt[idx].float()
             if augment_inputs:
                 xb = augment(xb)
-            loss = loss_fn(model(xb), yt[idx])
+                if amp:
+                    xb = xb.contiguous(memory_format=torch.channels_last)
             optimizer.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                loss = loss_fn(model(xb), yt[idx])
             loss.backward()
             optimizer.step()
             scheduler.step()
-            total_loss += loss.item() * len(idx)
-        if (epoch + 1) % log_every == 0 or epoch == 0:
-            print(f"    epoch {epoch + 1:3d}/{epochs}  train loss {total_loss / len(Xt):.4f}")
+            if log_loss:
+                total_loss.add_(loss.detach(), alpha=len(idx))
+        if log_loss:
+            print(f"    epoch {epoch + 1:3d}/{epochs}  train loss {total_loss.item() / len(Xt):.4f}")
 
     model.eval()
     probs = []
-    with torch.no_grad():
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
         for i in range(0, len(Xv), 256):
-            probs.append(torch.sigmoid(model(Xv[i:i + 256].float())).cpu().numpy())
-    return np.concatenate(probs)
+            xb = Xv[i:i + 256].float()
+            if amp and augment_inputs:
+                xb = xb.contiguous(memory_format=torch.channels_last)
+            probs.append(torch.sigmoid(model(xb).float()))
+    return torch.cat(probs).cpu().numpy()

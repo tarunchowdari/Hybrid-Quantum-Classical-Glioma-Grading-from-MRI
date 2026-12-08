@@ -16,16 +16,17 @@ class RyCZCircuit(nn.Module):
     Qubit 0 is the most significant bit of the basis index: index = sum_i b_i * 2^(n-1-i).
     """
 
-    def __init__(self, n, layers):
+    def __init__(self, n, layers, *, qft=False):
         super().__init__()
         self.n, self.layers = n, layers
+        self.qft = qft
         # Wide initial angles: with tiny angles the circuit is close to the identity and the readout
         # only sees the squared amplitudes, i.e. it throws away the sign information in the input.
         self.theta = nn.Parameter((torch.rand(layers, n) * 2 - 1) * np.pi)
 
         index = torch.arange(2 ** n)
         bits = torch.stack([(index >> (n - 1 - q)) & 1 for q in range(n)], dim=1)  # (2^n, n)
-        ring = [(q, (q + 1) % n) for q in range(n)] if n > 2 else [(0, 1)]
+        ring = [(q, (q + 1) % n) for q in range(n)] if n > 2 else ([(0, 1)] if n == 2 else [])
         cz = torch.ones(2 ** n)
         for a, b in ring:
             cz = cz * (1 - 2 * (bits[:, a] & bits[:, b]).float())  # -1 on basis states where both qubits are 1
@@ -33,16 +34,31 @@ class RyCZCircuit(nn.Module):
         self.register_buffer("z_sign", 1 - 2 * bits.float())  # (2^n, n): +1 where the qubit is 0, -1 where it is 1
 
     def forward(self, amplitudes):
-        batch, n = amplitudes.shape[0], self.n
+        n = self.n
+        dim = 2 ** n
         psi = amplitudes
+        if self.qft:
+            # A unitary inverse FFT implements the positive-sign QFT with standard basis ordering.
+            transformed = torch.fft.ifft(psi, norm="ortho")
+            psi = torch.stack((transformed.real, transformed.imag), dim=1).flatten(0, 1)
+        batch = psi.shape[0]
+        half_angles = self.theta * 0.5
+        cosines = half_angles.cos()
+        sines = half_angles.sin()
         for layer in range(self.layers):
             for q in range(n):
-                c, s = torch.cos(self.theta[layer, q] / 2), torch.sin(self.theta[layer, q] / 2)
+                c, s = cosines[layer, q], sines[layer, q]
                 psi = psi.reshape(batch, 2 ** q, 2, 2 ** (n - q - 1))
                 zero, one = psi[:, :, 0], psi[:, :, 1]
                 psi = torch.stack([c * zero - s * one, s * zero + c * one], dim=2)  # Ry = [[c, -s], [s, c]]
-            psi = psi.reshape(batch, 2 ** n) * self.cz
-        return (psi ** 2) @ self.z_sign  # (batch, n) expectation values of Pauli-Z
+            psi = psi.reshape(batch, dim)
+            if layer < self.layers - 1:
+                psi = psi * self.cz
+        # The final CZ ring only changes signs, which cancel in the Z measurement.
+        probabilities = psi.square()
+        if self.qft:
+            probabilities = probabilities.reshape(-1, 2, dim).sum(dim=1)
+        return probabilities @ self.z_sign
 
 
 # ============================================================================ model
@@ -60,15 +76,15 @@ class CNNEncoder(nn.Module):
 
 
 class Hybrid(nn.Module):
-    def __init__(self, encoder, core, n_qubits, layers, hidden):
+    def __init__(self, encoder, core, n_qubits, layers, hidden, *, qft=False):
         super().__init__()
         self.core_kind = core
         dim = 2 ** n_qubits
         self.enc = CNNEncoder(dim) if encoder == "cnn" else nn.Identity()  # "pca" features arrive precomputed
         if core == "quantum":
-            self.core = RyCZCircuit(n_qubits, layers)
+            self.core = RyCZCircuit(n_qubits, layers, qft=qft)
             features = n_qubits
-        elif core == "classical":  # same input size, same readout size, similar parameter count
+        elif core == "classical":  # same input and readout sizes
             self.core = nn.Sequential(nn.Linear(dim, n_qubits), nn.Tanh())
             features = n_qubits
         else:
@@ -82,8 +98,17 @@ class Hybrid(nn.Module):
     def forward(self, x):
         v = self.enc(x)
         if self.core_kind == "quantum":
-            v = v / (v.norm(dim=1, keepdim=True) + 1e-8)  # amplitude encoding: unit-length state vector
-        return self.head(self.core(v)).squeeze(1)
+            with torch.autocast(device_type=v.device.type, enabled=False):
+                v = v.to(self.core.theta.dtype)
+                # Zero vectors use the |0...0> basis state.
+                norm = v.norm(dim=1, keepdim=True)
+                zero = norm == 0
+                v = v / torch.where(zero, 1.0, norm)
+                v = torch.cat((torch.where(zero, 1.0, v[:, :1]), v[:, 1:]), dim=1)
+                v = self.core(v)
+        else:
+            v = self.core(v)
+        return self.head(v).squeeze(1)
 
 
 # ============================================================================ training
@@ -104,10 +129,10 @@ def make_fit_predict(args, device):
         seed_everything(seed)
         if args.encoder == "pca":
             X_train, X_val = pca_features(X_train, X_val, 2 ** args.qubits, seed)
-        model = Hybrid(args.encoder, args.core, args.qubits, args.layers, args.hidden).to(device)
+        model = Hybrid(args.encoder, args.core, args.qubits, args.layers, args.hidden, qft=args.qft).to(device)
         probs = fit_and_predict(model, X_train, y_train, X_val, epochs=args.epochs, batch_size=args.bs,
                                 lr=args.lr, device=device, circuit_lr=args.qlr,
-                                augment_inputs=(args.encoder == "cnn"), log_every=10)
+                                augment_inputs=(args.encoder == "cnn"), log_every=10, amp=args.amp)
         return probs, count_params(model)
 
     return fit_predict
@@ -140,15 +165,20 @@ def check():
 
     theta = circuit.theta.detach().numpy()
     cz = np.diag(circuit.cz.detach().numpy().astype(float))
-    dense = []
-    for b in range(amplitudes.shape[0]):
-        psi = amplitudes[b].numpy().copy()
-        for layer in range(layers):
-            psi = cz @ (kron_all([ry(theta[layer, q]) for q in range(n)]) @ psi)
-        dense.append([psi @ kron_all([Z if k == q else I for k in range(n)]) @ psi for q in range(n)])
-    error = np.abs(got - np.array(dense)).max()
-    print(f"max |simulator - dense matrices| = {error:.2e}")
-    assert error < 1e-9, "simulator disagrees with the dense-matrix reference"
+    unitary = np.eye(2 ** n)
+    for layer in range(layers):
+        unitary = cz @ kron_all([ry(theta[layer, q]) for q in range(n)]) @ unitary
+    index = np.arange(2 ** n)
+    fourier = np.exp(2j * np.pi * np.outer(index, index) / len(index)) / np.sqrt(len(index))
+    z_sign = np.stack([np.diag(kron_all([Z if k == q else I for k in range(n)])) for q in range(n)], axis=1)
+    for qft in (False, True):
+        circuit.qft = qft
+        dense = unitary @ fourier if qft else unitary
+        reference = (np.abs(amplitudes.numpy() @ dense.T) ** 2) @ z_sign
+        got_variant = circuit(amplitudes).detach().numpy()
+        error = np.abs(got_variant - reference).max()
+        print(f"max |simulator - dense matrices| (QFT={qft}) = {error:.2e}")
+        assert error < 1e-9, "simulator disagrees with the dense-matrix reference"
 
     try:
         import pennylane as qml
@@ -168,7 +198,15 @@ def check():
             return [qml.expval(qml.PauliZ(q)) for q in range(n)]
 
         reference = np.array([np.array(circuit_pl(amplitudes[b].numpy(), theta)) for b in range(amplitudes.shape[0])])
-        print(f"max |simulator - PennyLane|      = {np.abs(got - reference).max():.2e}")
+        error = np.abs(got - reference).max()
+        print(f"max |simulator - PennyLane|      = {error:.2e}")
+        assert error < 1e-9, "simulator disagrees with PennyLane"
+    def forward_with_angles(state, angles):
+        return torch.func.functional_call(circuit, {"theta": angles}, (state,))
+
+    for qft in (False, True):
+        circuit.qft = qft
+        assert torch.autograd.gradcheck(forward_with_angles, (amplitudes.requires_grad_(), circuit.theta))
     print("simulator OK")
 
 
@@ -185,6 +223,8 @@ def main():
     ap.add_argument("--bs", type=int, default=64, help="batch size")
     ap.add_argument("--lr", type=float, default=2e-3, help="peak learning rate for network weights")
     ap.add_argument("--qlr", type=float, default=5e-2, help="peak learning rate for the circuit's rotation angles")
+    ap.add_argument("--amp", action="store_true", help="use bfloat16 mixed precision outside the quantum circuit")
+    ap.add_argument("--qft", action="store_true", help="apply a QFT after amplitude encoding")
     ap.add_argument("--seeds", type=int, default=1, help="repeat the whole CV with this many seeds")
     ap.add_argument("--eval-test", action="store_true",
                     help="train on all CV patients and score the held-out test patients (use ONCE)")
@@ -194,11 +234,17 @@ def main():
 
     if args.check:
         return check()
+    if args.qubits < 1 or args.layers < 1 or args.hidden < 0:
+        ap.error("qubits and layers must be positive and hidden must be nonnegative")
+    if args.qft and args.core != "quantum":
+        ap.error("--qft requires the quantum core")
 
     device = get_device()
     print("device:", device)
     suffix = f"_L{args.layers}_h{args.hidden}" if args.core == "quantum" else f"_h{args.hidden}"
-    tag = f"hybrid_{args.encoder}_{args.core}_q{args.qubits}{suffix}"
+    tag = f"hybrid_{args.encoder}_{args.core}_q{args.qubits}{suffix}" + ("_amp" if args.amp else "")
+    if args.qft:
+        tag += "_qft"
     run_experiment(make_fit_predict(args, device), args, tag)
 
 

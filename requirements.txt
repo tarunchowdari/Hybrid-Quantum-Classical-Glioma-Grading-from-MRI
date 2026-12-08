@@ -1,16 +1,14 @@
 # Versions are not pinned: run `pip freeze > requirements.lock` in your own environment to record the exact ones you used.
 numpy
 scipy
-scikit-learn
+scikit-learn>=1.2
 pandas
 matplotlib
 tqdm
 nibabel
 scikit-image
-joblib
+joblib>=1.3
 # PyTorch: install the build matching your CUDA version from https://pytorch.org/get-started/locally/
-torch
-# Optional, only for `python quantum_hybrid.py --check` (simulator cross-check)
-pennylane
-# Optional, only for `classical_ml.py --model xgboost`
-xgboost
+torch>=2.1
+# Optional: pip install pennylane for the external simulator cross-check.
+# Optional: pip install xgboost for classical_ml.py --model xgboost.
